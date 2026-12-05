@@ -29,6 +29,7 @@ final class StatusAction implements ActionInterface
         match ($details['upc_status']) {
             null => $request->markNew(),
             Api::STATUS_PENDING => $request->markPending(),
+            Api::STATUS_AUTHORIZED => $request->markAuthorized(),
             Api::STATUS_CAPTURED => $request->markCaptured(),
             Api::STATUS_FAILED => $request->markFailed(),
             Api::STATUS_EXPIRED => $request->markExpired(),

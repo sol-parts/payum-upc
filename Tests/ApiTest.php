@@ -53,7 +53,7 @@ final class ApiTest extends TestCase
 
     public static function invalidCheckout(): iterable
     {
-        yield 'hold' => [['Delay' => 1]];
+        yield 'invalid delay' => [['Delay' => 2]];
         yield 'fractional minor units' => [['TotalAmount' => 12.5]];
         yield 'zero amount' => [['TotalAmount' => '0']];
         yield 'long order' => [['OrderID' => \str_repeat('a', 21)]];
@@ -301,6 +301,122 @@ final class ApiTest extends TestCase
         $this->expectException(LogicException::class);
         $this->expectExceptionMessage('with code "503". Content: unavailable');
         $this->api($client)->getStatus(Protocol::payment());
+    }
+
+    public function testHoldCheckoutSignatureIncludesDelay(): void
+    {
+        $fields = $this->api()->prepareCheckout(Protocol::payment() + ['Delay' => 1]);
+        self::assertSame('1', $fields['Delay']);
+        self::assertSame(1, \openssl_verify(
+            '1234567;E1234567;261102120000;attempt-1,1;980;12550;notify-test;',
+            \base64_decode($fields['Signature'], true),
+            Protocol::publicKey('merchant'),
+            \OPENSSL_ALGO_SHA512,
+        ));
+        $notification = $this->api()->verifyNotification(Protocol::notification(['Delay' => '1']));
+        self::assertTrue($this->api()->notificationMatches(Protocol::payment() + ['Delay' => 1], $notification));
+        self::assertStringContainsString("Delay=1\n", $this->api()->notificationResponse($notification, true));
+        self::assertFalse($this->api()->notificationMatches(Protocol::payment() + ['Delay' => 1], $this->api()->verifyNotification(Protocol::notification())));
+    }
+
+    /** @param list<array<string, mixed>> $history */
+    #[DataProvider('holdHistories')]
+    public function testSignedHoldHistory(array $history, string $expected): void
+    {
+        foreach ([$history, \array_reverse($history)] as $results) {
+            $client = $this->createMock(HttpClientInterface::class);
+            $client->expects(self::once())->method('send')->willReturn(new Response(200, [], Protocol::status($results)));
+            $snapshot = $this->api($client)->getStatus(Protocol::payment() + ['Delay' => '1']);
+            self::assertSame($expected, $snapshot['upc_status']);
+            self::assertSame($results, $snapshot['status_results']);
+            if (\in_array($expected, [Api::STATUS_AUTHORIZED, Api::STATUS_CAPTURED], true)) {
+                self::assertSame('601411039294', $snapshot['RRN']);
+            }
+        }
+    }
+
+    public static function holdHistories(): iterable
+    {
+        yield 'hold' => [[Protocol::holdResult()], Api::STATUS_AUTHORIZED];
+        yield 'capture' => [[Protocol::holdResult('POSTAUTH'), Protocol::purchaseResult()], Api::STATUS_CAPTURED];
+        yield 'completion before settlement row' => [[Protocol::holdResult('POSTAUTH')], Api::STATUS_CAPTURED];
+        yield 'release' => [[Protocol::holdResult(), Protocol::holdResult('REVERSE')], Api::STATUS_CANCELED];
+        yield 'expired checkout' => [[Protocol::holdResult('PREAUTH', '411')], Api::STATUS_EXPIRED];
+        yield 'canceled checkout' => [[Protocol::holdResult('PREAUTH', '504')], Api::STATUS_CANCELED];
+        yield '430 is a terminal rejection, not a purchase' => [[Protocol::holdResult('PREAUTH', '430')], Api::STATUS_UNKNOWN];
+        yield 'decline then hold' => [[Protocol::holdResult('PREAUTH', '105'), Protocol::holdResult()], Api::STATUS_AUTHORIZED];
+        yield 'empty' => [[], Api::STATUS_UNKNOWN];
+        yield 'two holds' => [[Protocol::holdResult(), Protocol::holdResult()], Api::STATUS_UNKNOWN];
+        yield 'unknown operation' => [[Protocol::holdResult('OTHER')], Api::STATUS_UNKNOWN];
+        yield 'inconsistent bank codes' => [[\array_replace(Protocol::holdResult(), ['actionCode' => '503'])], Api::STATUS_UNKNOWN];
+        yield 'settlement and reversal need reconciliation' => [[Protocol::purchaseResult(), Protocol::holdResult('REVERSE')], Api::STATUS_UNKNOWN];
+        yield 'expiry and approval need reconciliation' => [[Protocol::holdResult(), Protocol::holdResult('PREAUTH', '411')], Api::STATUS_UNKNOWN];
+    }
+
+    public function testHoldMustMatchOriginalAmountAndCurrency(): void
+    {
+        foreach ([['amount' => 1], ['currency' => '840']] as $mismatch) {
+            $client = $this->createStub(HttpClientInterface::class);
+            $client->method('send')->willReturn(new Response(200, [], Protocol::status([\array_replace(Protocol::holdResult(), $mismatch)])));
+            try {
+                $this->api($client)->getStatus(Protocol::payment() + ['Delay' => '1']);
+                self::fail('Mismatched hold must not authorize the payment.');
+            } catch (LogicException $e) {
+                self::assertStringContainsString('Status amount or currency mismatch', $e->getMessage());
+            }
+        }
+    }
+
+    public function testCapturePostsFullAmountAndParsesHtmlTextResponse(): void
+    {
+        $client = $this->createMock(HttpClientInterface::class);
+        $client->expects(self::once())->method('send')->willReturnCallback(static function (RequestInterface $request): Response {
+            self::assertSame('https://ecg.test.upc.ua/go/capture', (string) $request->getUri());
+            \parse_str((string) $request->getBody(), $fields);
+            self::assertSame('12550', $fields['PostauthorizationAmount']);
+            self::assertSame('12550', $fields['TotalAmount']);
+            self::assertArrayNotHasKey('SD', $fields);
+            self::assertArrayNotHasKey('Delay', $fields);
+            self::assertArrayNotHasKey('upc_status', $fields);
+            self::assertSame(1, \openssl_verify(
+                '1234567;E1234567;261102120000;attempt-1;980;12550;;123456;601411039294;12550;',
+                \base64_decode($fields['Signature'], true),
+                Protocol::publicKey('merchant'),
+                \OPENSSL_ALGO_SHA512,
+            ));
+
+            return new Response(200, [], "<html><body><p>TranCode=000\n TerminalID= E1234567\n MerchantID=1234567\n</p></body></html>");
+        });
+        $this->api($client)->capture(Protocol::payment() + ['Delay' => '1', 'ApprovalCode' => '123456', 'RRN' => '601411039294', 'upc_status' => Api::STATUS_AUTHORIZED]);
+    }
+
+    public function testPartialCaptureIsRejectedBeforeHttp(): void
+    {
+        $client = $this->createMock(HttpClientInterface::class);
+        $client->expects(self::never())->method('send');
+        $this->expectException(LogicException::class);
+        $this->expectExceptionMessage('Only full UPC hold capture');
+        $this->api($client)->capture(Protocol::payment() + ['ApprovalCode' => '123456', 'RRN' => '601411039294', 'PostauthorizationAmount' => '100']);
+    }
+
+    public function testHoldCancellationUsesRepaymentWithoutDelayOrSd(): void
+    {
+        $client = $this->createMock(HttpClientInterface::class);
+        $client->expects(self::once())->method('send')->willReturnCallback(static function (RequestInterface $request): Response {
+            self::assertSame('https://ecg.test.upc.ua/go/repayment', (string) $request->getUri());
+            \parse_str((string) $request->getBody(), $fields);
+            self::assertArrayNotHasKey('Delay', $fields);
+            self::assertArrayNotHasKey('RefundAmount', $fields);
+            self::assertSame(1, \openssl_verify(
+                '1234567;E1234567;261102120000;attempt-1;980;12550;;123456;601411039294;',
+                \base64_decode($fields['Signature'], true),
+                Protocol::publicKey('merchant'),
+                \OPENSSL_ALGO_SHA512,
+            ));
+
+            return new Response(200, [], Protocol::refundTextResponse());
+        });
+        $this->api($client)->cancel(Protocol::payment() + ['Delay' => '1', 'ApprovalCode' => '123456', 'RRN' => '601411039294']);
     }
 
     private function api(?HttpClientInterface $client = null): Api

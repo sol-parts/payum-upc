@@ -16,6 +16,8 @@ namespace SolParts\PayumUpc;
 use Http\Discovery\Psr17FactoryDiscovery;
 use Payum\Core\Bridge\Spl\ArrayObject;
 use Payum\Core\GatewayFactory;
+use SolParts\PayumUpc\Action\Api\DoCaptureAction;
+use SolParts\PayumUpc\Action\AuthorizeAction;
 use SolParts\PayumUpc\Action\CancelAction;
 use SolParts\PayumUpc\Action\CaptureAction;
 use SolParts\PayumUpc\Action\ConvertPaymentAction;
@@ -32,6 +34,8 @@ final class UpcGatewayFactory extends GatewayFactory
         $config->defaults([
             'payum.factory_name' => 'upc',
             'payum.factory_title' => 'UPC e-Commerce Connect',
+            'payum.action.authorize' => new AuthorizeAction(),
+            'payum.action.api.do_capture' => new DoCaptureAction(),
             'payum.action.capture' => new CaptureAction(),
             'payum.action.cancel' => new CancelAction(),
             'payum.action.convert_payment' => new ConvertPaymentAction(),

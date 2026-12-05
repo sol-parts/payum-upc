@@ -24,7 +24,9 @@ Besides the offline test suite, the gateway was checked against the UPC sandbox:
   for the terminal), a request with a corrupted signature returned `405`.
 
 Not yet verified: a successful full refund on a terminal with refund API access,
-and UPC's response to a checkout signed with an unregistered merchant certificate.
+UPC's response to a checkout signed with an unregistered merchant certificate,
+and the hold lifecycle on a hold-enabled terminal. The development terminal returned
+`430` for preauthorization; this does not disable the implementation.
 
 ## Supported requests
 
@@ -32,20 +34,61 @@ and UPC's response to a checkout signed with an unregistered merchant certificat
 |---|---|
 | `Convert` | Converts a payment to numeric ISO 4217 currency, integer minor units and a unique 20-character UPC order ID. |
 | `Capture` | Signs and posts the browser to `/go/pay`. Reloading the same capture link checks the existing attempt. A fresh capture link can request a separate attempt after Sync. |
+| `Authorize` | Starts hosted preauthorization with signed `Delay=1`. A confirmed hold maps to `authorized`. |
+| `DoCapture` | Captures the full authorized amount through `/go/capture`, using the existing request from `sol-parts/payum-contracts`. |
 | `Notify` | Verifies RSA-SHA512, resolves the payment through signed `SD`, checks the original transaction fields and returns the UPC acknowledgement. |
 | `Sync` | Sends an RSA-SHA256 signed JSON request to `/go/service/01`, verifies the response and updates the payment snapshot. |
-| `GetHumanStatus` | Maps the stored snapshot to Payum new/pending/captured/failed/expired/canceled/refunded/unknown. Attempt declines preserve the host state through unknown. |
+| `GetHumanStatus` | Maps the stored snapshot to Payum new/pending/authorized/captured/failed/expired/canceled/refunded/unknown. Attempt declines preserve the host state through unknown. |
 | `Refund` | Synchronizes the purchase first, then requests a full refund through `/go/repayment`. UPC must enable this API for the terminal. |
-| `Cancel` | No bank operation for single-stage checkout. Leaves the payment available to Notify/Sync even if the host cancels the business order. Confirmed purchases require `Refund`. |
+| `Cancel` | Releases a confirmed hold through `/go/repayment`. For single-stage checkout, leaves the payment available to Notify/Sync. Confirmed purchases require `Refund`. |
 
-Preauthorization, settlement or reversal of holds, partial refunds, recurring
-payments and card tokenization are not implemented. `Delay=1` and `RefundAmount`
-are rejected explicitly. Status history may contain several declined `PURCHASE`
-attempts and one confirmed purchase with matching amount and currency. Unknown
-operation types, multiple successful purchases, and mixed cancellation/expiry
-histories map to `unknown`; the gateway never treats a successful refund/hold as a purchase.
-Automatic reconciliation of operations performed outside this gateway awaits the
-complete UPC status-history contract.
+Partial capture/refund, recurring payments and card tokenization are not implemented.
+`PostauthorizationAmount`, when supplied, must equal the original `TotalAmount`;
+`RefundAmount` is rejected. Purchase retry behavior is unchanged. Unknown operation
+types and ambiguous histories remain `unknown` rather than proving a charge or release.
+
+## Hold payments
+
+Use a Payum **authorize token** and `Authorize` to start a hold. After signed Notify,
+the payment stays pending until signed status confirms preauthorization. The initial
+request determines the mode; returning to the same payment never switches it between
+hold and immediate purchase.
+
+```php
+use Payum\Core\Request\Authorize;
+use Payum\Core\Request\Cancel;
+use SolParts\PayumContracts\Request\Api\DoCapture;
+
+$gateway->execute(new Authorize($authorizeToken)); // Hosted page, via HttpPostRedirect.
+// After the customer has authorized the full amount and Sync confirms the hold:
+$gateway->execute(new DoCapture($payment));        // Settle the full hold.
+// Alternatively, before settlement:
+$gateway->execute(new Cancel($payment));           // Release the full hold.
+```
+
+Both server operations synchronize first and use the approval code and RRN from the
+signed status response. Success requires a matching merchant/terminal and `TranCode=000`.
+Capture produces `captured`; release produces `canceled`. A repeated completed command
+does not send another POST. A settled hold requires `Refund`, not `Cancel`.
+
+`upc_capture_requested` and `upc_cancel_requested` record submitted commands. After a
+timeout or an ambiguous response, the next command first reconciles the signed status;
+it cannot resend the operation blindly or run the opposite operation. Definite terminal
+rejections clear the relevant flag. Code `507` (already captured) triggers reconciliation,
+not an assumption that this payment was successfully settled. Failed release throws the
+existing `PaymentSessionInProgressException` so the host can keep cancellation blocked.
+The package uses the existing `sol-parts/payum-contracts` 1.0.1 contracts; it adds
+no host state or accounting fields.
+
+**Bank acceptance still pending.** Local tests use synthetic signed hold histories with
+`PREAUTH`, `POSTAUTH`, `PURCHASE` and `REVERSE`. The public JSON-status documentation does
+not enumerate all hold operation values; these fixtures are not recordings from UPC.
+The `/go/capture` field set follows UPC's preauthorization documentation. Its signature
+currently uses the referenced-operation sequence with empty SD, ApprovalCode, RRN and
+PostauthorizationAmount; the public documentation does not specify that signature
+sequence explicitly. Confirm its acceptance and the exact history values on the first
+hold-enabled terminal, then retain redacted response fixtures. The tests verify the
+implemented requests, signatures and state transitions, not bank acceptance.
 
 ## Configuration
 
@@ -75,7 +118,7 @@ certificates differ. Keys and certificates are never copied into payment details
 `sandbox` defaults to `true` (`https://ecg.test.upc.ua`); `false` selects
 `https://secure.upc.ua`. Credentials, tokens and payment storage must be isolated
 between environments. Configure the HTTP client to verify TLS, reject cross-origin
-redirects and avoid automatic retries of refund POSTs. Optional
+redirects and avoid automatic retries of capture, cancellation or refund POSTs. Optional
 `payum.http_message_factory` and `payum.http_stream_factory` accept PSR-17 factories;
 otherwise the gateway uses discovery.
 
@@ -105,7 +148,7 @@ otherwise the gateway uses discovery.
 Invalid signatures receive HTTP 400 before token lookup. Authenticated messages
 for a different amount, currency, order, purchase time or token receive `reverse`
 without modifying the payment. Repeated notifications cannot undo a confirmed
-capture or refund. Unauthenticated Notify fields, including `Rrn`, are discarded;
+hold, capture, cancellation or refund. Unauthenticated Notify fields, including `Rrn`, are discarded;
 refund identifiers come from signed status responses.
 
 The host must serialize operations on the same payment and persist details even
@@ -181,7 +224,8 @@ credentials or network requests are used.
 
 1. Have UPC register the merchant's public certificate for the terminal. Configure
    the merchant and terminal IDs, matching merchant private key, and UPC verification
-   certificate for that environment. Select single-stage card payments.
+   certificate for that environment. For holds, have UPC enable preauthorization
+   and its capture/reversal operations for the terminal.
 2. Set the terminal's `NOTIFY_URL` to the store's public callback. With PayumBundle
    the route is `/payment/notify/unsafe/{gateway}` on the store's HTTPS domain.
    Use the gateway name configured for that terminal. The endpoint must accept UPC
@@ -193,6 +237,11 @@ credentials or network requests are used.
 4. If the merchant will use API refunds, verify a full refund of that purchase and
    its accounting entry on a terminal with refund access before enabling automatic
    refunds. The development sandbox returned `455` for this operation.
+
+5. If the merchant will use holds, verify both full lifecycles: `Authorize → DoCapture`
+   and `Authorize → Cancel`. Check the signed history, the hold release on the card,
+   and the host's existing accounting transitions. A local test pass does not replace
+   this terminal acceptance check.
 
 ## Protocol sources
 

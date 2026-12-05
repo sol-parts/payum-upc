@@ -24,6 +24,7 @@ use SolParts\PayumUpc\Exception\UpcApiException;
 final class Api
 {
     public const STATUS_PENDING = 'pending';
+    public const STATUS_AUTHORIZED = 'authorized';
     public const STATUS_CAPTURED = 'captured';
     public const STATUS_FAILED = 'failed';
     public const STATUS_EXPIRED = 'expired';
@@ -87,9 +88,11 @@ final class Api
         if (!\in_array($fields['locale'], ['uk', 'en'], true)) {
             throw new LogicException('UPC locale must be uk or en.');
         }
-        // Hold settlement has a different protocol; never silently turn it into a purchase.
-        if (!\in_array($details['Delay'] ?? '', ['', '0', 0], true)) {
-            throw new LogicException('UPC preauthorization is not supported by this gateway.');
+        if (!\in_array($details['Delay'] ?? '', ['', '0', 0, '1', 1], true)) {
+            throw new LogicException('UPC Delay must be 0 or 1.');
+        }
+        if ('1' === (string) ($details['Delay'] ?? '')) {
+            $fields['Delay'] = '1';
         }
         if (isset($details['PurchaseDesc']) && '' !== $details['PurchaseDesc']) {
             if (!\is_string($details['PurchaseDesc']) || \mb_strlen($details['PurchaseDesc']) > 125) {
@@ -156,7 +159,9 @@ final class Api
             }
         }
 
-        return \in_array($notification['Delay'] ?? '', ['', '0'], true)
+        return ('1' === (string) ($details['Delay'] ?? '')
+            ? '1' === ($notification['Delay'] ?? '')
+            : \in_array($notification['Delay'] ?? '', ['', '0'], true))
             && !isset($notification['AltCurrency']) && !isset($notification['AltTotalAmount']);
     }
 
@@ -220,7 +225,9 @@ final class Api
                 throw new LogicException('Missing status results');
             }
 
-            return $this->statusSnapshot($payload['results'], $fields);
+            return '1' === (string) ($details['Delay'] ?? '')
+                ? $this->holdStatusSnapshot($payload['results'], $fields)
+                : $this->statusSnapshot($payload['results'], $fields);
         } catch (\JsonException|LogicException $e) {
             throw $this->failure($e->getMessage(), $url, (string) $response->getStatusCode(), $content, $e);
         }
@@ -228,6 +235,36 @@ final class Api
 
     /** @param array<string, mixed> $details */
     public function refund(array $details): void
+    {
+        $this->repayment($details, 'Refund');
+    }
+
+    /** @param array<string, mixed> $details */
+    public function cancel(array $details): void
+    {
+        $this->repayment($details, 'Hold cancellation');
+    }
+
+    /** @param array<string, mixed> $details */
+    public function capture(array $details): void
+    {
+        $fields = $this->paymentFields($details);
+        $fields['ApprovalCode'] = self::field($details, 'ApprovalCode', 6);
+        $fields['RRN'] = self::field($details, 'RRN', 12);
+        $fields['PostauthorizationAmount'] = self::field($details + ['PostauthorizationAmount' => $fields['TotalAmount']], 'PostauthorizationAmount', 12);
+        if ($fields['PostauthorizationAmount'] !== $fields['TotalAmount']) {
+            throw new LogicException('Only full UPC hold capture is supported.');
+        }
+        // Use the referenced-operation signature with the completion amount.
+        // Its acceptance by /go/capture still needs a hold-enabled terminal.
+        $data = $this->purchaseSignatureData($fields + ['SD' => ''])
+            . $fields['ApprovalCode'] . ';' . $fields['RRN'] . ';' . $fields['PostauthorizationAmount'] . ';';
+        $fields['Signature'] = $this->sign($data, \OPENSSL_ALGO_SHA512);
+        $this->submitOperation('/go/capture', $fields, 'Capture');
+    }
+
+    /** @param array<string, mixed> $details */
+    private function repayment(array $details, string $operation): void
     {
         $fields = $this->paymentFields($details);
         $fields['ApprovalCode'] = self::field($details, 'ApprovalCode', 6);
@@ -242,7 +279,13 @@ final class Api
             $data .= $fields['Ref3'] . ';';
         }
         $fields['Signature'] = $this->sign($data, \OPENSSL_ALGO_SHA512);
-        $url = $this->baseUrl . '/go/repayment';
+        $this->submitOperation('/go/repayment', $fields, $operation);
+    }
+
+    /** @param array<string, string> $fields */
+    private function submitOperation(string $path, array $fields, string $operation): void
+    {
+        $url = $this->baseUrl . $path;
         $response = $this->post($url, \http_build_query($fields, '', '&', \PHP_QUERY_RFC3986), 'application/x-www-form-urlencoded');
         $httpCode = (string) $response->getStatusCode();
         $content = (string) $response->getBody();
@@ -250,34 +293,39 @@ final class Api
         if (\str_starts_with(\ltrim($content), '<')) {
             $document = new \DOMDocument();
             if (!@$document->loadHTML($content, \LIBXML_NONET | \LIBXML_NOERROR | \LIBXML_NOWARNING)) {
-                throw $this->failure('Invalid refund response', $url, $httpCode, $content);
+                throw $this->failure('Invalid ' . \strtolower($operation) . ' response', $url, $httpCode, $content);
             }
             foreach ($document->getElementsByTagName('input') as $input) {
                 $name = $input->getAttribute('name');
                 if (isset($result[$name])) {
-                    throw $this->failure('Duplicate refund response field', $url, $httpCode, $content);
+                    throw $this->failure('Duplicate ' . \strtolower($operation) . ' response field', $url, $httpCode, $content);
                 }
                 $result[$name] = $input->getAttribute('value');
             }
-        } else {
+            // Capture also returns name=value lines inside an HTML paragraph.
+            if (!$result) {
+                $content = $document->textContent;
+            }
+        }
+        if (!$result) {
             // The live endpoint also returns one name=value field per line.
             foreach (\preg_split('/\r\n|\r|\n/', \trim($content)) ?: [] as $line) {
                 if ('' === \trim($line)) {
                     continue;
                 }
-                $field = \explode('=', $line, 2);
+                $field = \array_map('trim', \explode('=', \trim($line), 2));
                 if (2 !== \count($field) || !\preg_match('/^[A-Za-z][A-Za-z0-9_]*$/D', $field[0])) {
-                    throw $this->failure('Invalid refund response', $url, $httpCode, $content);
+                    throw $this->failure('Invalid ' . \strtolower($operation) . ' response', $url, $httpCode, $content);
                 }
                 if (isset($result[$field[0]])) {
-                    throw $this->failure('Duplicate refund response field', $url, $httpCode, $content);
+                    throw $this->failure('Duplicate ' . \strtolower($operation) . ' response field', $url, $httpCode, $content);
                 }
                 $result[$field[0]] = $field[1];
             }
         }
         $matchesTerminal = ($result['MerchantID'] ?? null) === $this->merchantId && ($result['TerminalID'] ?? null) === $this->terminalId;
         if (!$matchesTerminal || '000' !== ($result['TranCode'] ?? null) || !empty($result['ERROR'])) {
-            $reason = 'Refund rejected or invalid response';
+            $reason = $operation . ' rejected or invalid response';
             if (\preg_match('/^[0-9]{3}$/D', $result['TranCode'] ?? '')) {
                 $reason .= ' (UPC TranCode=' . $result['TranCode'] . ')';
             }
@@ -343,6 +391,58 @@ final class Api
         }
 
         return $snapshot;
+    }
+
+    /** @param list<mixed> $results
+     * @param array<string, string> $fields
+     *
+     * @return array<string, mixed>
+     */
+    private function holdStatusSnapshot(array $results, array $fields): array
+    {
+        $unknown = ['upc_status' => self::STATUS_UNKNOWN, 'status_results' => $results];
+        $successful = [];
+        foreach ($results as $result) {
+            if (!\is_array($result) || !\in_array($result['operType'] ?? null, ['PREAUTH', 'POSTAUTH', 'PURCHASE', 'REVERSE'], true)) {
+                return $unknown;
+            }
+            if (self::field($result, 'amount', 12) !== $fields['TotalAmount'] || self::field($result, 'currency', 3) !== $fields['Currency']) {
+                throw new LogicException('Status amount or currency mismatch');
+            }
+            $code = self::field($result, 'tranCode', 3);
+            if ('000' === $code) {
+                if ('000' !== ($result['actionCode'] ?? null) || isset($successful[$result['operType']])) {
+                    return $unknown;
+                }
+                $successful[$result['operType']] = $result;
+            } elseif (\count($results) > 1 && \in_array($code, ['411', '503', '504'], true)) {
+                return $unknown;
+            }
+        }
+        if (isset($successful['REVERSE'])) {
+            // A reversal mixed with a settled purchase needs reconciliation, not a guessed void.
+            if (isset($successful['PURCHASE']) || isset($successful['POSTAUTH'])) {
+                return $unknown;
+            }
+
+            return ['upc_status' => self::STATUS_CANCELED, 'TranCode' => '000', 'status_results' => $results];
+        }
+        // UPC converts PREAUTH to POSTAUTH and adds PURCHASE when it settles the hold.
+        $result = $successful['PURCHASE'] ?? $successful['POSTAUTH'] ?? $successful['PREAUTH'] ?? null;
+        if (null === $result) {
+            if (1 === \count($results) && 'PREAUTH' === $results[0]['operType']) {
+                return ['upc_status' => self::statusForCode(self::field($results[0], 'tranCode', 3)), 'TranCode' => $results[0]['tranCode'], 'status_results' => $results];
+            }
+
+            return $unknown;
+        }
+
+        return [
+            'upc_status' => 'PREAUTH' === $result['operType'] ? self::STATUS_AUTHORIZED : self::STATUS_CAPTURED,
+            'TranCode' => '000', 'status_results' => $results,
+            'ApprovalCode' => self::field($result, 'approvalCode', 6),
+            'RRN' => self::field($result, 'rrn', 12),
+        ];
     }
 
     /** @param array<string, mixed> $details

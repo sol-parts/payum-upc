@@ -59,7 +59,7 @@ final class NotifyAction implements ActionInterface, ApiAwareInterface, GatewayA
             && $token->getGatewayName() === $details['upc_gateway_name'];
         // Local order cancellation must not discard a genuine bank payment.
         if ($matches && '000' !== $details['TranCode']
-            && !\in_array($details['upc_status'], [Api::STATUS_CAPTURED, Api::STATUS_REFUNDED], true)) {
+            && !\in_array($details['upc_status'], [Api::STATUS_AUTHORIZED, Api::STATUS_CAPTURED, Api::STATUS_REFUNDED], true)) {
             $details['XID'] = $notification['XID'];
             $details['TranCode'] = $notification['TranCode'];
             $details['ApprovalCode'] = $notification['ApprovalCode'];

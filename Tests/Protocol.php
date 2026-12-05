@@ -103,6 +103,14 @@ final class Protocol
         return \json_encode(['header' => $header, 'payload' => $payload, 'signature' => $encode($signature)], \JSON_THROW_ON_ERROR);
     }
 
+    /** Synthetic hold history until a hold-enabled terminal supplies recorded fixtures.
+     * @return array<string, mixed>
+     */
+    public static function holdResult(string $operation = 'PREAUTH', string $code = '000'): array
+    {
+        return \array_replace(self::purchaseResult(), ['operType' => $operation, 'tranCode' => $code, 'actionCode' => $code]);
+    }
+
     public static function refundResponse(string $code = '000'): string
     {
         return '<html><body><form><input name="MerchantID" value="1234567"><input name="TerminalID" value="E1234567"><input name="TranCode" value="' . $code . '"></form></body></html>';

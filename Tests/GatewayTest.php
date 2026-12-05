@@ -27,6 +27,7 @@ use Payum\Core\Model\Payment;
 use Payum\Core\Model\Token;
 use Payum\Core\Reply\HttpPostRedirect;
 use Payum\Core\Reply\HttpResponse;
+use Payum\Core\Request\Authorize;
 use Payum\Core\Request\Cancel;
 use Payum\Core\Request\Capture;
 use Payum\Core\Request\Convert;
@@ -40,6 +41,7 @@ use Payum\Core\Storage\StorageInterface;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\RequestInterface;
+use SolParts\PayumContracts\Request\Api\DoCapture;
 use SolParts\PayumUpc\Api;
 use SolParts\PayumUpc\Reply\NewPaymentRequired;
 use SolParts\PayumUpc\UpcGatewayFactory;
@@ -527,10 +529,232 @@ final class GatewayTest extends TestCase
     public static function states(): iterable
     {
         yield [null, 'new'];
-        foreach (['pending', 'captured', 'failed', 'expired', 'canceled', 'refunded', 'unknown'] as $state) {
+        foreach (['pending', 'authorized', 'captured', 'failed', 'expired', 'canceled', 'refunded', 'unknown'] as $state) {
             yield [$state, $state];
         }
         yield ['', 'unknown'];
+    }
+
+    #[DataProvider('holdOperations')]
+    public function testFullHoldLifecycleAndDuplicateCommands(string $operation, string $expected): void
+    {
+        $client = $this->createMock(HttpClientInterface::class);
+        $client->expects(self::exactly('capture' === $operation ? 4 : 3))->method('send')->willReturnOnConsecutiveCalls(
+            new Response(200, [], Protocol::status([Protocol::holdResult()])),
+            new Response(200, [], Protocol::status([Protocol::holdResult()])),
+            new Response(200, [], Protocol::refundTextResponse()),
+            new Response(200, [], Protocol::status([Protocol::holdResult()])),
+        );
+        $gateway = $this->gateway($client);
+        try {
+            $gateway->execute(new Authorize($this->captureToken));
+            self::fail('Expected the hold form');
+        } catch (HttpPostRedirect $reply) {
+            self::assertSame('1', $reply->getFields()['Delay']);
+            self::assertSame('12550', $reply->getFields()['TotalAmount']);
+        }
+        $original = $this->payment->getDetails();
+        $this->http->request = Protocol::notification($original);
+        self::assertStringContainsString('Response.action=approve', $this->notify($gateway)->getContent());
+        self::assertSame(Api::STATUS_PENDING, $this->payment->getDetails()['upc_status']);
+        $gateway->execute(new Sync($this->payment));
+        $gateway->execute($status = new GetHumanStatus($this->payment));
+        self::assertTrue($status->isAuthorized());
+        self::assertSame('601411039294', $this->payment->getDetails()['RRN']);
+
+        $command = 'capture' === $operation ? DoCapture::class : Cancel::class;
+        $gateway->execute(new $command($this->payment));
+        self::assertSame($expected, $this->payment->getDetails()['upc_status']);
+        $gateway->execute(new $command($this->payment)); // No second POST.
+        $gateway->execute(new Sync($this->payment)); // A stale PREAUTH cannot undo completion.
+        $this->http->request = Protocol::notification(\array_replace($original, ['TranCode' => '105']));
+        self::assertStringContainsString('Response.action=approve', $this->notify($gateway)->getContent());
+        self::assertSame($expected, $this->payment->getDetails()['upc_status']);
+        self::assertSame($original['OrderID'], $this->payment->getDetails()['OrderID']);
+        self::assertSame('1', $this->payment->getDetails()['Delay']);
+    }
+
+    public static function holdOperations(): iterable
+    {
+        yield 'capture' => ['capture', Api::STATUS_CAPTURED];
+        yield 'cancel' => ['cancel', Api::STATUS_CANCELED];
+    }
+
+    public function testAuthorizeReturnAndFreshLinkNeverReopenAnApprovedHold(): void
+    {
+        $this->initializedHold();
+        $client = $this->createMock(HttpClientInterface::class);
+        $client->expects(self::exactly(2))->method('send')->willReturn(new Response(200, [], Protocol::status([Protocol::holdResult()])));
+        $gateway = $this->gateway($client);
+        $gateway->execute(new Authorize($this->captureToken));
+        $this->captureToken->setAfterUrl('https://example.com/other-intent');
+        $gateway->execute(new Capture($this->captureToken));
+        self::assertSame(Api::STATUS_AUTHORIZED, $this->payment->getDetails()['upc_status']);
+        self::assertSame('1', $this->payment->getDetails()['Delay']);
+    }
+
+    public function testHoldDeclinedWith430CanRequestAnotherPayment(): void
+    {
+        $this->initializedHold();
+        $client = $this->createMock(HttpClientInterface::class);
+        $client->expects(self::once())->method('send')->willReturn(new Response(200, [], Protocol::status([Protocol::holdResult('PREAUTH', '430')])));
+        $this->captureToken->setAfterUrl('https://example.com/other-intent');
+        $this->expectException(NewPaymentRequired::class);
+        $this->gateway($client)->execute(new Authorize($this->captureToken));
+    }
+
+    #[DataProvider('holdOperations')]
+    public function testHoldOperationTimeoutCannotBeResubmittedBlindly(string $operation): void
+    {
+        $this->initializedHold();
+        $client = $this->createMock(HttpClientInterface::class);
+        $client->expects(self::exactly(3))->method('send')->willReturnOnConsecutiveCalls(
+            new Response(200, [], Protocol::status([Protocol::holdResult()])),
+            new Response(520, [], 'error code: 520'),
+            new Response(200, [], Protocol::status([Protocol::holdResult()])),
+        );
+        $gateway = $this->gateway($client);
+        $command = 'capture' === $operation ? DoCapture::class : Cancel::class;
+        try {
+            $gateway->execute(new $command($this->payment));
+            self::fail('Expected an uncertain operation');
+        } catch (LogicException $e) {
+            self::assertStringContainsString('with code "520"', $e->getMessage());
+        }
+        self::assertSame(Api::STATUS_AUTHORIZED, $this->payment->getDetails()['upc_status']);
+        self::assertTrue($this->payment->getDetails()['upc_' . $operation . '_requested']);
+        $this->expectException(LogicException::class);
+        $this->expectExceptionMessage('Reconcile it before retrying');
+        $gateway->execute(new $command($this->payment));
+    }
+
+    #[DataProvider('holdOperations')]
+    public function testDisabledHoldApiCanBeRetriedAfterConfigurationFix(string $operation, string $expected): void
+    {
+        $this->initializedHold();
+        $client = $this->createMock(HttpClientInterface::class);
+        $client->expects(self::exactly(4))->method('send')->willReturnOnConsecutiveCalls(
+            new Response(200, [], Protocol::status([Protocol::holdResult()])),
+            new Response(200, [], Protocol::refundTextResponse('455')),
+            new Response(200, [], Protocol::status([Protocol::holdResult()])),
+            new Response(200, [], Protocol::refundTextResponse()),
+        );
+        $gateway = $this->gateway($client);
+        $command = 'capture' === $operation ? DoCapture::class : Cancel::class;
+        try {
+            $gateway->execute(new $command($this->payment));
+            self::fail('Expected terminal rejection');
+        } catch (LogicException $e) {
+            self::assertStringContainsString('UPC TranCode=455', $e->getMessage());
+        }
+        self::assertSame(Api::STATUS_AUTHORIZED, $this->payment->getDetails()['upc_status']);
+        self::assertArrayNotHasKey('upc_' . $operation . '_requested', $this->payment->getDetails());
+        $gateway->execute(new $command($this->payment));
+        self::assertSame($expected, $this->payment->getDetails()['upc_status']);
+    }
+
+    public function testAlreadyCapturedCodeRequiresSignedConfirmation(): void
+    {
+        $this->initializedHold();
+        $client = $this->createMock(HttpClientInterface::class);
+        $client->expects(self::exactly(3))->method('send')->willReturnOnConsecutiveCalls(
+            new Response(200, [], Protocol::status([Protocol::holdResult()])),
+            new Response(200, [], Protocol::refundTextResponse('507')),
+            new Response(200, [], Protocol::status([Protocol::holdResult('POSTAUTH'), Protocol::purchaseResult()])),
+        );
+        $this->gateway($client)->execute(new DoCapture($this->payment));
+        self::assertSame(Api::STATUS_CAPTURED, $this->payment->getDetails()['upc_status']);
+    }
+
+    public function testCancelCannotReverseASettledHoldAsIfItWereStillAuthorized(): void
+    {
+        $this->initializedHold();
+        $client = $this->createMock(HttpClientInterface::class);
+        $client->expects(self::once())->method('send')->willReturn(new Response(200, [], Protocol::status([Protocol::holdResult('POSTAUTH'), Protocol::purchaseResult()])));
+        $this->expectException(LogicException::class);
+        $this->expectExceptionMessage('Confirmed purchases require Refund');
+        $this->gateway($client)->execute(new Cancel($this->payment));
+    }
+
+    /** @param list<array<string, mixed>> $history */
+    #[DataProvider('unconfirmedHolds')]
+    public function testHoldOperationsNeedAFreshConfirmedHold(array $history): void
+    {
+        foreach ([DoCapture::class, Cancel::class] as $command) {
+            $this->initializedHold();
+            $this->payment->setDetails(\array_replace($this->payment->getDetails(), ['upc_status' => Api::STATUS_AUTHORIZED, 'TranCode' => '000']));
+            $client = $this->createMock(HttpClientInterface::class);
+            $client->expects(self::once())->method('send')->willReturn(new Response(200, [], Protocol::status($history)));
+            try {
+                $this->gateway($client)->execute(new $command($this->payment));
+                self::fail('An old authorized state cannot substitute fresh bank confirmation.');
+            } catch (LogicException $e) {
+                self::assertStringContainsString('Only a confirmed UPC hold', $e->getMessage());
+            }
+            self::assertArrayNotHasKey('upc_capture_requested', $this->payment->getDetails());
+            self::assertArrayNotHasKey('upc_cancel_requested', $this->payment->getDetails());
+        }
+    }
+
+    public static function unconfirmedHolds(): iterable
+    {
+        yield 'empty history' => [[]];
+        yield 'unfinished authorization' => [[Protocol::holdResult('PREAUTH', '601')]];
+        yield 'unrecognized operation' => [[Protocol::holdResult('OTHER')]];
+    }
+
+    #[DataProvider('invalidHoldOperationResponses')]
+    public function testInvalidHoldResponseNeverCompletesTheOperation(string $response): void
+    {
+        foreach ([DoCapture::class, Cancel::class] as $command) {
+            $this->initializedHold();
+            $client = $this->createMock(HttpClientInterface::class);
+            $client->expects(self::exactly(2))->method('send')->willReturnOnConsecutiveCalls(
+                new Response(200, [], Protocol::status([Protocol::holdResult()])),
+                new Response(200, [], $response),
+            );
+            try {
+                $this->gateway($client)->execute(new $command($this->payment));
+                self::fail('Expected invalid operation response');
+            } catch (LogicException) {
+                self::assertSame(Api::STATUS_AUTHORIZED, $this->payment->getDetails()['upc_status']);
+            }
+        }
+    }
+
+    public static function invalidHoldOperationResponses(): iterable
+    {
+        yield 'wrong terminal' => [\str_replace('E1234567', 'E7654321', Protocol::refundTextResponse())];
+        yield 'missing merchant' => ["TranCode=000\nTerminalID=E1234567"];
+        yield 'duplicate code' => [Protocol::refundTextResponse('508') . 'TranCode=000'];
+        yield 'success with error' => [Protocol::refundTextResponse() . 'ERROR=Rejected'];
+        yield 'invalid response' => ['not a protocol response'];
+    }
+
+    public function testUnknownOutcomeCaptureCanBeReconciledWithoutRepeatingPost(): void
+    {
+        $this->initializedHold();
+        $client = $this->createMock(HttpClientInterface::class);
+        $client->expects(self::exactly(3))->method('send')->willReturnOnConsecutiveCalls(
+            new Response(200, [], Protocol::status([Protocol::holdResult()])),
+            new Response(520, [], 'error code: 520'),
+            new Response(200, [], Protocol::status([Protocol::holdResult('POSTAUTH'), Protocol::purchaseResult()])),
+        );
+        $gateway = $this->gateway($client);
+        try {
+            $gateway->execute(new DoCapture($this->payment));
+            self::fail('Expected HTTP error');
+        } catch (LogicException) {
+            self::assertTrue($this->payment->getDetails()['upc_capture_requested']);
+        }
+        $gateway->execute(new DoCapture($this->payment));
+        self::assertSame(Api::STATUS_CAPTURED, $this->payment->getDetails()['upc_status']);
+    }
+
+    private function initializedHold(): void
+    {
+        $this->initialized();
+        $this->payment->setDetails($this->payment->getDetails() + ['Delay' => '1']);
     }
 
     private function initialized(string $state = Api::STATUS_PENDING): void
